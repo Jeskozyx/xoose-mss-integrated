@@ -182,12 +182,11 @@ class Manifest:
         if self.build_format not in ["onedir", "onefile"]:
             raise ValidationError("Build format must be 'onedir' or 'onefile'", code="INVALID_BUILD_FORMAT")
 
+        self.clean_build = bool(build_conf.get("clean_build", False))
+
         self.entry_point = str(build_conf.get("entry_point", "backend/screenshot_service.py")).strip().replace("\\", "/")
         if not self.entry_point:
             raise ValidationError("Entry point cannot be empty", code="INVALID_ENTRY_POINT")
-
-        # Icon selection (defaults to heart.ico)
-        self.icon_file = str(build_conf.get("icon", "heart.ico")).strip().replace("\\", "/")
 
         # Verify entry point inside template
         entry_abs = self.template_source_path / self.entry_point
@@ -204,6 +203,40 @@ class Manifest:
         self.configuration: Dict[str, Any] = self.raw_data.get("configuration", {})
         if not isinstance(self.configuration, dict):
             raise ValidationError("'configuration' section must be an object", code="INVALID_CONFIGURATION")
+
+        # Icon selection: prefer explicit build.icon, fall back to configuration.icon, then heart.ico
+        raw_build_icon = build_conf.get("icon")
+        raw_conf_icon = self.configuration.get("icon")
+        build_icon = raw_build_icon.strip().replace("\\", "/") if isinstance(raw_build_icon, str) else ""
+        conf_icon = raw_conf_icon.strip().replace("\\", "/") if isinstance(raw_conf_icon, str) else ""
+
+        if build_icon and (Path(build_icon).name.lower() != "heart.ico" or not conf_icon):
+            selected_icon = build_icon
+        elif conf_icon:
+            selected_icon = conf_icon
+        else:
+            selected_icon = "heart.ico"
+
+        if ".." in Path(selected_icon).parts:
+            raise PathTraversalError(f"Invalid icon path: {selected_icon}")
+        self.icon_file = selected_icon
+
+        # System Tray icon selection: optional independent tray_icon (falls back to icon_file)
+        raw_build_tray = build_conf.get("tray_icon")
+        raw_conf_tray = self.configuration.get("tray_icon")
+        build_tray = raw_build_tray.strip().replace("\\", "/") if isinstance(raw_build_tray, str) else ""
+        conf_tray = raw_conf_tray.strip().replace("\\", "/") if isinstance(raw_conf_tray, str) else ""
+
+        if build_tray:
+            selected_tray_icon = build_tray
+        elif conf_tray:
+            selected_tray_icon = conf_tray
+        else:
+            selected_tray_icon = self.icon_file
+
+        if ".." in Path(selected_tray_icon).parts:
+            raise PathTraversalError(f"Invalid tray icon path: {selected_tray_icon}")
+        self.tray_icon_file = selected_tray_icon
 
         # 5. Editable files allowlist
         editable = self.raw_data.get("editable_files", [])
@@ -264,6 +297,8 @@ class Manifest:
                 "format": self.build_format,
                 "entry_point": self.entry_point,
                 "icon": self.icon_file,
+                "tray_icon": self.tray_icon_file,
+                "clean_build": self.clean_build,
             },
             "agent": {
                 "enabled": self.agent_enabled,

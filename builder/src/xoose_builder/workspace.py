@@ -3,6 +3,7 @@ Workspace management for isolated per-project application sources.
 """
 
 import configparser
+import io
 import json
 import os
 import re
@@ -218,6 +219,32 @@ def should_ignore(path: Path) -> bool:
     return False
 
 
+def _write_text_if_changed(path: Path, text: str) -> bool:
+    """Write UTF-8 text only if file content changed, preserving mtime when identical."""
+    if path.is_file():
+        try:
+            if path.read_text(encoding="utf-8") == text:
+                return False
+        except Exception:
+            pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return True
+
+
+def _copy_file_if_changed(src: Path, dst: Path) -> bool:
+    """Copy file with metadata only when destination is missing or content differs."""
+    if dst.is_file():
+        try:
+            if src.stat().st_size == dst.stat().st_size and src.read_bytes() == dst.read_bytes():
+                return False
+        except Exception:
+            pass
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dst)
+    return True
+
+
 class WorkspaceManager:
     """Manages isolated workspace creation and configuration injection."""
 
@@ -233,63 +260,153 @@ class WorkspaceManager:
 
     def create_workspace(self, manifest: Manifest, force: bool = False) -> Path:
         """
-        Creates an isolated clean copy of template source in the workspace.
+        Creates or updates an isolated clean copy of template source in the workspace.
         Applies configuration and feature flags without touching source template.
+        Uses in-place sync + write-if-changed when force=True on an existing workspace
+        so unchanged files preserve mtime for PyInstaller Analysis cache reuse.
         """
         dest_dir = self.get_project_workspace_path(manifest.app_slug)
         source_dir = manifest.template_source_path
+
+        requested_icon_name = Path(str(getattr(manifest, "icon_file", "") or "").replace("\\", "/")).name
+        requested_tray_icon_name = Path(
+            str(getattr(manifest, "tray_icon_file", "") or requested_icon_name or "").replace("\\", "/")
+        ).name
+        preserve_relpaths: Set[str] = {".xoose-manifest.json"}
+        managed_relpaths: Set[str] = {
+            "backend/config.ini",
+            "frontend/src/invite.html",
+            "frontend/src/yes.html",
+        }
 
         if dest_dir.exists():
             if not force:
                 raise WorkspaceCollisionError(
                     f"Workspace for slug '{manifest.app_slug}' already exists at {dest_dir}. Use force=True to overwrite."
                 )
-            shutil.rmtree(dest_dir)
+            for req_name in {requested_icon_name, requested_tray_icon_name}:
+                if req_name and req_name.lower().endswith(".ico"):
+                    existing_icon = dest_dir / "backend" / "resources" / req_name
+                    template_icon = source_dir / "backend" / "resources" / req_name
+                    if existing_icon.is_file() and not template_icon.exists():
+                        preserve_relpaths.add(f"backend/resources/{req_name}")
 
         dest_dir.mkdir(parents=True, exist_ok=True)
 
-        # Copy files recursively with strict ignore filters
-        self._copy_clean_tree(source_dir, dest_dir)
+        # Sync files recursively with strict ignore filters, preserving unchanged mtimes
+        self._sync_clean_tree(
+            source_dir,
+            dest_dir,
+            root_src=source_dir,
+            rel_prefix="",
+            skip_overwrite_relpaths=managed_relpaths,
+            preserve_relpaths=preserve_relpaths,
+        )
 
-        # Apply configuration & feature toggles to workspace copy
-        self._apply_configuration(dest_dir, manifest)
+        # Apply configuration & feature toggles to workspace copy (write-if-changed from template baseline)
+        self._apply_configuration(dest_dir, manifest, template_source_dir=source_dir)
 
-        # Write workspace manifest snapshot
+        # Write workspace manifest snapshot (write-if-changed)
         manifest_meta = dest_dir / ".xoose-manifest.json"
-        with open(manifest_meta, "w", encoding="utf-8") as f:
-            json.dump(manifest.to_dict(), f, indent=2)
+        _write_text_if_changed(manifest_meta, json.dumps(manifest.to_dict(), indent=2))
 
         return dest_dir
 
-    def _copy_clean_tree(self, src: Path, dst: Path):
+    def _sync_clean_tree(
+        self,
+        src: Path,
+        dst: Path,
+        *,
+        root_src: Path,
+        rel_prefix: str = "",
+        skip_overwrite_relpaths: Optional[Set[str]] = None,
+        preserve_relpaths: Optional[Set[str]] = None,
+    ) -> None:
+        skip_set = skip_overwrite_relpaths or set()
+        preserve_set = preserve_relpaths or set()
+        expected_names: Set[str] = set()
+
         for item in src.iterdir():
             if should_ignore(item):
                 continue
 
+            expected_names.add(item.name)
+            rel_path = f"{rel_prefix}/{item.name}" if rel_prefix else item.name
             target = dst / item.name
-            if item.is_symlink():
-                # Resolve and verify symlink target stays inside src
-                resolved_link = item.resolve()
-                ensure_path_contained(src, resolved_link)
-                if resolved_link.is_dir():
-                    target.mkdir(parents=True, exist_ok=True)
-                    self._copy_clean_tree(resolved_link, target)
-                else:
-                    shutil.copy2(resolved_link, target)
-            elif item.is_dir():
-                target.mkdir(parents=True, exist_ok=True)
-                self._copy_clean_tree(item, target)
-            else:
-                shutil.copy2(item, target)
 
-    def _apply_configuration(self, workspace_path: Path, manifest: Manifest):
-        """Inject configuration into workspace config.ini."""
+            if item.is_symlink():
+                resolved_link = item.resolve()
+                ensure_path_contained(root_src, resolved_link)
+                if resolved_link.is_dir():
+                    if target.is_file() or target.is_symlink():
+                        target.unlink()
+                    target.mkdir(parents=True, exist_ok=True)
+                    self._sync_clean_tree(
+                        resolved_link,
+                        target,
+                        root_src=root_src,
+                        rel_prefix=rel_path,
+                        skip_overwrite_relpaths=skip_set,
+                        preserve_relpaths=preserve_set,
+                    )
+                else:
+                    if rel_path in skip_set and target.is_file():
+                        continue
+                    _copy_file_if_changed(resolved_link, target)
+            elif item.is_dir():
+                if target.is_file() or target.is_symlink():
+                    target.unlink()
+                target.mkdir(parents=True, exist_ok=True)
+                self._sync_clean_tree(
+                    item,
+                    target,
+                    root_src=root_src,
+                    rel_prefix=rel_path,
+                    skip_overwrite_relpaths=skip_set,
+                    preserve_relpaths=preserve_set,
+                )
+            else:
+                if target.is_dir():
+                    shutil.rmtree(target)
+                if rel_path in skip_set and target.is_file():
+                    continue
+                _copy_file_if_changed(item, target)
+
+        # Remove stale files/directories not present in source template (except active preserved paths)
+        for existing in list(dst.iterdir()):
+            if existing.name in expected_names:
+                continue
+            rel_path = f"{rel_prefix}/{existing.name}" if rel_prefix else existing.name
+            if rel_path in preserve_set:
+                continue
+            if any(p.startswith(rel_path + "/") for p in preserve_set):
+                continue
+            if existing.is_dir() and not existing.is_symlink():
+                shutil.rmtree(existing)
+            else:
+                existing.unlink(missing_ok=True)
+
+    def _copy_clean_tree(self, src: Path, dst: Path):
+        self._sync_clean_tree(src, dst, root_src=src)
+
+    def _apply_configuration(
+        self,
+        workspace_path: Path,
+        manifest: Manifest,
+        template_source_dir: Optional[Path] = None,
+    ):
+        """Inject configuration into workspace config.ini (write-if-changed to preserve mtime)."""
         config_file = workspace_path / "backend" / "config.ini"
-        if not config_file.exists():
+        base_config_file = (
+            template_source_dir / "backend" / "config.ini"
+            if template_source_dir is not None and (template_source_dir / "backend" / "config.ini").is_file()
+            else config_file
+        )
+        if not base_config_file.exists():
             return
 
         parser = configparser.ConfigParser()
-        parser.read(config_file, encoding="utf-8")
+        parser.read(base_config_file, encoding="utf-8")
 
         conf = manifest.configuration
         feat = manifest.features
@@ -338,8 +455,14 @@ class WorkspaceManager:
         elif "notifications" in conf:
             parser["TRAY"]["notifications"] = "true" if conf["notifications"] else "false"
 
-        icon_val = getattr(manifest, "icon_file", None) or conf.get("icon") or "heart.ico"
-        parser["TRAY"]["icon"] = str(icon_val).strip()
+        raw_app_icon = str(getattr(manifest, "icon_file", "") or conf.get("icon") or "heart.ico").strip().replace("\\", "/")
+        app_icon_name = Path(raw_app_icon).name if raw_app_icon else "heart.ico"
+        raw_tray_icon = str(
+            getattr(manifest, "tray_icon_file", "") or conf.get("tray_icon") or app_icon_name
+        ).strip().replace("\\", "/")
+        tray_icon_name = Path(raw_tray_icon).name if raw_tray_icon else app_icon_name
+        parser["TRAY"]["app_icon"] = app_icon_name or "heart.ico"
+        parser["TRAY"]["icon"] = tray_icon_name or app_icon_name or "heart.ico"
 
         # [SECURITY] section
         if "SECURITY" not in parser:
@@ -375,24 +498,41 @@ class WorkspaceManager:
         parser["AGENT"]["realtime_enabled"] = "true" if manifest.agent_realtime_enabled else "false"
         parser["AGENT"]["app_version"] = manifest.agent_app_version
 
-        with open(config_file, "w", encoding="utf-8") as f:
-            parser.write(f)
+        buf = io.StringIO()
+        parser.write(buf)
+        rendered_config = buf.getvalue()
 
         # Audit akhir isi config.ini yang dihasilkan agar tidak pernah ada secret bocor
-        assert_no_forbidden_secrets(config_file.read_text(encoding="utf-8"), path="workspace.config.ini")
+        assert_no_forbidden_secrets(rendered_config, path="workspace.config.ini")
+
+        _write_text_if_changed(config_file, rendered_config)
 
         # Apply content customization to frontend HTML files in workspace
-        self._apply_frontend_customization(workspace_path, resolved_dates)
+        self._apply_frontend_customization(
+            workspace_path,
+            resolved_dates,
+            template_source_dir=template_source_dir,
+        )
 
-    def _apply_frontend_customization(self, workspace_path: Path, resolved_dates: dict):
-        """Update invite text, tanggal_date, and countdown target in frontend files inside workspace."""
+    def _apply_frontend_customization(
+        self,
+        workspace_path: Path,
+        resolved_dates: dict,
+        template_source_dir: Optional[Path] = None,
+    ):
+        """Update invite text, tanggal_date, and countdown target in frontend files (write-if-changed)."""
         new_text = resolved_dates["date_invitation_text"]
         new_target = resolved_dates["date_countdown_target"]
         new_tanggal_date = resolved_dates["tanggal_date"]
 
         invite_file = workspace_path / "frontend" / "src" / "invite.html"
-        if invite_file.exists() and new_text:
-            content = invite_file.read_text(encoding="utf-8")
+        base_invite = (
+            template_source_dir / "frontend" / "src" / "invite.html"
+            if template_source_dir is not None and (template_source_dir / "frontend" / "src" / "invite.html").is_file()
+            else invite_file
+        )
+        if base_invite.exists() and new_text:
+            content = base_invite.read_text(encoding="utf-8")
             # 1. Replace span id="inviteDateText" if present
             content = re.sub(
                 r'(<span\s+id="inviteDateText">)(.*?)(</span>)',
@@ -413,11 +553,16 @@ class WorkspaceManager:
             )
             # 3. Fallback direct string replace for legacy/test HTML
             content = content.replace("SABTU, 5 DESEMBER 2026", new_text)
-            invite_file.write_text(content, encoding="utf-8")
+            _write_text_if_changed(invite_file, content)
 
         yes_file = workspace_path / "frontend" / "src" / "yes.html"
-        if yes_file.exists():
-            content = yes_file.read_text(encoding="utf-8")
+        base_yes = (
+            template_source_dir / "frontend" / "src" / "yes.html"
+            if template_source_dir is not None and (template_source_dir / "frontend" / "src" / "yes.html").is_file()
+            else yes_file
+        )
+        if base_yes.exists():
+            content = base_yes.read_text(encoding="utf-8")
             if new_target:
                 content = re.sub(
                     r"const\s+TARGET\s*=\s*new\s+Date\('[^']*'\);",
@@ -431,4 +576,4 @@ class WorkspaceManager:
                     f"const CONFIG_INVITE_TEXT = '{new_text.replace(chr(39), chr(92) + chr(39))}';",
                     content,
                 )
-            yes_file.write_text(content, encoding="utf-8")
+            _write_text_if_changed(yes_file, content)

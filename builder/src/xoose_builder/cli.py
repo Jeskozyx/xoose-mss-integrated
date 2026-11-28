@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import sys
+import time
 from pathlib import Path
 
 # Ensure Windows user environment variables are populated when invoked from web servers (Apache / PHP-FPM)
@@ -36,6 +37,7 @@ if sys.platform == "win32":
 
 from xoose_builder.browser_bundle import BrowserCaptureBundler
 from xoose_builder.builder import BuildEngine
+from xoose_builder.cache import DEFAULT_CACHE_DIR, DEFAULT_SPEC_DIR
 from xoose_builder.exceptions import BuilderError
 from xoose_builder.manifest import Manifest
 from xoose_builder.signer import compute_sha256, sign_checksum_hmac
@@ -91,12 +93,15 @@ def handle_workspace(args):
 
 
 def handle_build(args):
-    """Handles 'build' subcommand executing PyInstaller."""
+    """Handles 'build' subcommand executing PyInstaller with persistent cache and managed spec."""
     manifest = Manifest.from_file(args.manifest)
     workspace_root = args.workspace_root or "D:/KULIAH/KODINGAN/xoose-loveyou/workspace"
     output_dir = args.output_dir or "D:/KULIAH/KODINGAN/xoose-loveyou/builds"
     logs_dir = args.logs_dir or "D:/KULIAH/KODINGAN/xoose-loveyou/logs"
+    cache_dir = args.cache_dir or str(DEFAULT_CACHE_DIR)
+    spec_dir = args.spec_dir or str(DEFAULT_SPEC_DIR)
 
+    ws_start = time.perf_counter()
     manager = WorkspaceManager(workspace_root)
     workspace_path = manager.get_project_workspace_path(manifest.app_slug)
 
@@ -105,17 +110,23 @@ def handle_build(args):
     else:
         # Pastikan konfigurasi dan kustomisasi tanggal terbaru selalu diterapkan sebelum build
         manager._apply_configuration(workspace_path, manifest)
+    workspace_ms = int(round((time.perf_counter() - ws_start) * 1000.0))
 
     engine = BuildEngine(
         workspace_path=workspace_path,
         output_dir=Path(output_dir),
         logs_dir=Path(logs_dir),
+        cache_dir=Path(cache_dir),
+        spec_dir=Path(spec_dir),
     )
 
+    clean_build_flag = True if getattr(args, "clean_build", False) else None
     result = engine.build(
         manifest=manifest,
         build_id=args.build_id,
         format_override=args.format,
+        clean_build=clean_build_flag,
+        workspace_ms=workspace_ms,
     )
     print_json_response(result, 0)
 
@@ -185,9 +196,12 @@ def build_parser() -> argparse.ArgumentParser:
     build_p.add_argument("--workspace-root", default=None, help="Root workspace directory")
     build_p.add_argument("--output-dir", default=None, help="Target build output directory")
     build_p.add_argument("--logs-dir", default=None, help="Target logs directory")
+    build_p.add_argument("--cache-dir", default=None, help="Persistent PyInstaller cache directory")
+    build_p.add_argument("--spec-dir", default=None, help="Managed PyInstaller .spec directory")
     build_p.add_argument("--build-id", default=None, help="Unique build identifier")
     build_p.add_argument("--format", choices=["onedir", "onefile"], default=None, help="Build format override")
     build_p.add_argument("--force", action="store_true", help="Force rebuild/overwrite workspace")
+    build_p.add_argument("--clean-build", action="store_true", help="Clear cache key workpath and pass --clean to PyInstaller")
     build_p.set_defaults(func=handle_build)
 
     # sign
