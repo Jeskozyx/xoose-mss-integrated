@@ -108,6 +108,8 @@ def handle_build(args):
     if not workspace_path.exists() or args.force:
         workspace_path = manager.create_workspace(manifest, force=args.force)
     else:
+        # Sinkronkan file runtime Python terbaru dari template tanpa menimpa file editable/ikon kustom
+        manager.sync_runtime_files(workspace_path, manifest)
         # Pastikan konfigurasi dan kustomisasi tanggal terbaru selalu diterapkan sebelum build
         manager._apply_configuration(workspace_path, manifest)
     workspace_ms = int(round((time.perf_counter() - ws_start) * 1000.0))

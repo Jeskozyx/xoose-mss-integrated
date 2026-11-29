@@ -1,6 +1,8 @@
 # Runtime directories
 workspace/
 builds/
+cache/
+specs/
 logs/
 temp/
 browser-extension/dist/

@@ -312,6 +312,23 @@ class WorkspaceManager:
 
         return dest_dir
 
+    def sync_runtime_files(self, workspace_path: Path, manifest: Manifest) -> None:
+        """
+        Syncs updated Python runtime modules from template_source_path into an existing
+        workspace (write-if-changed to preserve mtimes), without touching user-editable
+        files (config.ini, frontend HTML/CSS) or custom .ico icons.
+        """
+        source_backend = manifest.template_source_path / "backend"
+        dest_backend = workspace_path / "backend"
+        if not source_backend.is_dir() or not dest_backend.is_dir():
+            return
+
+        for py_file in source_backend.rglob("*.py"):
+            if should_ignore(py_file) or any(part in DEFAULT_IGNORE_NAMES for part in py_file.relative_to(source_backend).parts):
+                continue
+            rel = py_file.relative_to(source_backend)
+            _copy_file_if_changed(py_file, dest_backend / rel)
+
     def _sync_clean_tree(
         self,
         src: Path,
